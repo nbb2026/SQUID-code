@@ -1,4 +1,8 @@
-# SQUID_all_NH_dev.py
+# SQUID-code
+
+Monitoring for the MPMS 3 support systems.
+
+## SQUID_all_NH_dev.py
 
 One Tk window with three tabs, in the style of `3-Transport-Code/Transport_all_NH_dev.py`:
 
