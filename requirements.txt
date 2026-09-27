@@ -1,0 +1,8 @@
+# SQUID_all_NH_dev.py on the MPMS 3 Windows PC (64-bit Python 3.13)
+pyserial>=3.5          # WP810 Modbus RTU
+pywinauto>=0.6.8       # EverCool window automation
+pywin32>=306
+comtypes>=1.2
+numpy>=1.26,<3         # Camera Gauge
+Pillow>=10,<13
+mss>=9                 # Camera Gauge screen capture

@@ -1,0 +1,6 @@
+# ServerChan SendKeys for the MPMS 3 lab notifications, one per line.
+# Secret: anyone holding a key can push messages to that recipient.
+# Copy to serverchan_sendkeys.txt and fill in. The SERVERCHAN_SENDKEY / _2 environment
+# variables override these when set.
+SCTxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SCTyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy

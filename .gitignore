@@ -1,0 +1,16 @@
+# Secrets: ServerChan SendKeys, never committed.
+serverchan_sendkeys.txt
+
+# Runtime output written beside the script.
+WP810_history.csv
+Camera_Gauge_settings.json
+Camera_Gauge_history.csv
+Camera_Gauge_last_frame.png
+evercool_controls.txt
+EverCool_logs/
+SQUID_all_NH_self_test.txt
+
+__pycache__/
+*.py[cod]
+.DS_Store
+**/.DS_Store
