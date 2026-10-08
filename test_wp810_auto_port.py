@@ -1,5 +1,6 @@
 """WP810 Auto port: found at start, lost and found again on another COM
-number, and a fixed port still stopping as before.  No Tk, no serial port."""
+number, only ever opening the WP810's adapter, and a fixed port still
+stopping as before.  No Tk, no serial port."""
 import importlib.util
 import queue
 import sys
@@ -23,7 +24,8 @@ class Bus:
     """Which COM ports exist and what answers on each."""
 
     def __init__(self):
-        self.ports = {}          # name -> list of replies; each a tuple, None (timeout) or "gone"
+        self.ports = {}          # name -> list of replies; each a tuple or None (timeout)
+        self.others = {}         # other devices' ports (the lab PC's COM1 and COM3): never to be opened
         self.opened = []
 
     def master(self, port, baud=9600, timeout=0.35, **_):
@@ -31,6 +33,9 @@ class Bus:
 
         class Master:
             def __enter__(self):
+                if port in bus.others:
+                    bus.opened.append(port)
+                    return self
                 if port not in bus.ports:
                     raise OSError(f"could not open port '{port}': FileNotFoundError")
                 bus.opened.append(port)
@@ -57,9 +62,12 @@ class AutoPortTests(unittest.TestCase):
         self.saved = (wp.RTUMaster, wp.AUTO_SEARCH_RETRY_SECONDS)
         wp.RTUMaster = self.bus.master
         wp.AUTO_SEARCH_RETRY_SECONDS = 0.01
-        self.listing = lambda: [types.SimpleNamespace(device=name, description="USB Serial Port",
-                                                      hwid="USB VID:PID=0403:6001", vid=0x0403)
-                                for name in sorted(self.bus.ports)]
+        # As on the lab PC: the WP810's Prolific PL2303GR, and other devices' ports.
+        self.listing = lambda: [types.SimpleNamespace(device=name, description="Prolific PL2303GR USB Serial COM Port",
+                                                      hwid="USB VID:PID=067B:23A3", vid=0x067B, pid=0x23A3)
+                                for name in sorted(self.bus.ports)] + [
+            types.SimpleNamespace(device=name, description=text, hwid="", vid=None, pid=None)
+            for name, text in sorted(self.bus.others.items())]
         self.saved_candidates = wp.serial_port_candidates
         original = wp.serial_port_candidates
         wp.serial_port_candidates = lambda preferred="", ports=None: original(preferred, self.listing())
@@ -95,12 +103,14 @@ class AutoPortTests(unittest.TestCase):
         return events
 
     def test_auto_finds_the_wp810_whatever_its_com_number(self):
-        self.bus.ports = {"COM3": [None], "COM5": [(186, 163)]}
+        self.bus.ports = {"COM5": [(186, 163)]}
+        self.bus.others = {"COM3": "Intel(R) Active Management Technology - SOL (COM3)"}
         events = self.run_worker(self.config(wp.AUTO_PORT),
                                  lambda ev: sum(e[0] == "reading" for e in ev) >= 3)
         connected = [e[1]["port"] for e in events if e[0] == "connected"]
         self.assertEqual(connected, ["COM5"])
-        self.assertEqual(events[0], ("searching", ["COM3", "COM5"]))
+        self.assertEqual(events[0], ("searching", ["COM5"]))
+        self.assertNotIn("COM3", self.bus.opened)
         reading = next(e[1] for e in events if e[0] == "reading")
         self.assertAlmostEqual(reading[2], 18.6)
         self.assertAlmostEqual(reading[3], 16.3)
@@ -139,8 +149,27 @@ class AutoPortTests(unittest.TestCase):
         self.assertEqual([e[1]["port"] for e in events if e[0] == "connected"], ["COM4", "COM6"])
         self.assertNotIn("fatal", [e[0] for e in events])
 
+    def test_only_the_wp810_adapter_is_ever_opened(self):
+        # The WP810 does not answer: Auto keeps checking its adapter, and
+        # never opens COM1 or COM3 (on the lab PC, opening COM3, Intel AMT
+        # Serial-over-LAN, raised an Apex One Device Control violation).
+        self.bus.ports = {"COM4": [None]}
+        self.bus.others = {"COM1": "Communications Port (COM1)",
+                           "COM3": "Intel(R) Active Management Technology - SOL (COM3)"}
+        events = self.run_worker(self.config(wp.AUTO_PORT),
+                                 lambda ev: sum(e[0] == "searching" for e in ev) >= 3)
+        self.assertEqual(set(self.bus.opened), {"COM4"})
+        self.assertEqual([e[1] for e in events if e[0] == "searching"][:3], [["COM4"]] * 3)
+
+    def test_no_adapter_plugged_in_opens_nothing(self):
+        self.bus.others = {"COM1": "Communications Port (COM1)"}
+        events = self.run_worker(self.config(wp.AUTO_PORT),
+                                 lambda ev: sum(e[0] == "searching" for e in ev) >= 2)
+        self.assertEqual(self.bus.opened, [])
+        self.assertEqual([e[1] for e in events if e[0] == "searching"][:2], [[], []])
+
     def test_nothing_found_keeps_searching_until_disconnect(self):
-        self.bus.ports = {"COM3": [None]}
+        self.bus.ports = {"COM4": [None]}
         events = self.run_worker(self.config(wp.AUTO_PORT),
                                  lambda ev: sum(e[0] == "searching" for e in ev) >= 3)
         self.assertGreaterEqual([e[0] for e in events].count("searching"), 3)

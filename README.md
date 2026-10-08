@@ -26,11 +26,12 @@ py -3.13 SQUID_all_NH_dev.py evercool inspect        # EverCool command line (in
 
 ## WP810 serial port
 
-The WP810 tab's Serial Port list starts at **Auto**, the default. It finds the
-WP810 on whatever COM number Windows gave the adapter, using a read-only
-Modbus request. If the WP810 stops answering, it searches every 5 s and carries
-on where it answers again. Choosing a fixed port, such as COM4, keeps the old
-behaviour. See `WP810/README.md`. `test_wp810_auto_port.py` checks it
+The WP810 tab's Serial Port list starts at **Auto**, the default. Auto takes
+the COM port of the WP810's Prolific PL2303GR adapter (`USB\VID_067B&PID_23A3`)
+from Windows' device list, whatever its COM number, and never opens any other
+serial port. If the WP810 stops answering, it checks the adapter every 5 s and
+carries on when the WP810 answers. Choosing a fixed port, such as COM4, keeps
+the old behaviour. See `WP810/README.md`. `test_wp810_auto_port.py` checks it
 with simulated ports, without a window or a serial port.
 
 ## ServerChan notifications

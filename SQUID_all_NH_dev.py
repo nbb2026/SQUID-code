@@ -185,11 +185,17 @@ class RTUMaster:
         return list(struct.unpack(">" + "H" * count, payload))
 
 
-# Serial port detection.  "Auto" searches every serial port for the WP810 with
-# the same read-only request the monitor sends (FC03, flow and temperature),
-# so the monitor keeps working when Windows gives the USB adapter another COM
-# number, and finds it again if it stops answering.
+# Serial port detection.  "Auto" takes the COM port of the WP810's USB-RS485
+# adapter by its hardware ID, read from Windows' device list (nothing is
+# opened to find it), then checks it with the monitor's own read-only request
+# (FC03, flow and temperature).  No other serial port is ever opened: on the
+# lab PC, COM1 and COM3 (Intel AMT Serial-over-LAN) belong to other devices,
+# and opening them raised an Apex One Device Control violation.  If the WP810
+# stops answering, Auto keeps checking the adapter and carries on when it does.
 AUTO_PORT = "Auto"
+# (USB vendor ID, product ID): the Prolific PL2303GR, Hardware ID
+# USB\VID_067B&PID_23A3, as listed on the lab PC on 2026-10-08.
+WP810_ADAPTER_IDS = ((0x067B, 0x23A3),)
 AUTO_SEARCH_RETRY_SECONDS = 5.0
 PROBE_TIMEOUT_SECONDS = 0.3
 PROBE_ATTEMPTS = 2
@@ -217,24 +223,21 @@ def _port_number(name: str) -> tuple[int, str]:
 
 
 def serial_port_candidates(preferred: str = "", ports: list[object] | None = None) -> list[str]:
-    """Serial ports to search, in order: ``preferred`` (where the WP810 last
-    answered), USB serial adapters, then the rest, each by COM number.
-    Bluetooth links are skipped: the WP810 is wired, and opening one can hang
-    or send the request to a paired device.  ``ports``: list_ports.comports()
-    entries, read afresh when None."""
+    """The COM ports of WP810 adapters (WP810_ADAPTER_IDS), by COM number,
+    ``preferred`` (where the WP810 last answered) first.  Every other serial
+    port is left out, so it is never opened.  ``ports``: list_ports.comports()
+    entries (Windows' device list; listing opens nothing), read when None."""
     if ports is None:
         from serial.tools import list_ports  # type: ignore
 
         ports = list(list_ports.comports())
-    usb: list[str] = []
-    other: list[str] = []
-    for item in ports:
-        device = str(getattr(item, "device", "") or "")
-        text = f"{getattr(item, 'description', '')} {getattr(item, 'hwid', '')}".lower()
-        if not device or "bluetooth" in text or "bthenum" in text:
-            continue
-        (usb if getattr(item, "vid", None) is not None else other).append(device)
-    ordered = sorted(usb, key=_port_number) + sorted(other, key=_port_number)
+    adapters = [
+        str(item.device)
+        for item in ports
+        if getattr(item, "device", "")
+        and (getattr(item, "vid", None), getattr(item, "pid", None)) in WP810_ADAPTER_IDS
+    ]
+    ordered = sorted(adapters, key=_port_number)
     if preferred in ordered:
         ordered.remove(preferred)
         ordered.insert(0, preferred)
@@ -2104,7 +2107,9 @@ class FlowGUI:
                         f"ID {config['slave']} · FC03 · Flow register {config['register']}{again}"
                     )
                 elif event == "searching":
-                    ports = ", ".join(payload) or "no serial ports found"  # type: ignore[arg-type]
+                    ports = ", ".join(payload) or (  # type: ignore[arg-type]
+                        "no WP810 adapter (Prolific PL2303GR, USB VID_067B PID_23A3) plugged in"
+                    )
                     if self.__dict__.get("lost_port"):
                         self.set_status("Communication Error", ERROR)
                         self.detail_var.set(
@@ -2532,18 +2537,26 @@ def wp810_run_self_test(log_path: Path | None = None) -> int:
         lines.append("ServerChan URL check (no network request): PASS")
 
         class ListedPort:
-            def __init__(self, device: str, description: str, hwid: str, vid: int | None) -> None:
-                self.device, self.description, self.hwid, self.vid = device, description, hwid, vid
+            def __init__(
+                self, device: str, description: str, hwid: str, vid: int | None, pid: int | None
+            ) -> None:
+                self.device, self.description, self.hwid = device, description, hwid
+                self.vid, self.pid = vid, pid
 
+        # The lab PC's ports on 2026-10-08, plus a second PL2303GR and an FTDI.
         listed = [
-            ListedPort("COM3", "Standard Serial over Bluetooth link (COM3)", "BTHENUM\\{0}", None),
-            ListedPort("COM1", "Communications Port (COM1)", "ACPI\\PNP0501\\0", None),
-            ListedPort("COM10", "USB Serial Port (COM10)", "USB VID:PID=0403:6001", 0x0403),
-            ListedPort("COM7", "USB-SERIAL CH340 (COM7)", "USB VID:PID=1A86:7523", 0x1A86),
+            ListedPort("COM3", "Intel(R) Active Management Technology - SOL (COM3)",
+                       "PCI\\VEN_8086&DEV_43E3", None, None),
+            ListedPort("COM1", "Communications Port (COM1)", "ACPI\\PNP0501\\2", None, None),
+            ListedPort("COM4", "Prolific PL2303GR USB Serial COM Port (COM4)",
+                       "USB VID:PID=067B:23A3", 0x067B, 0x23A3),
+            ListedPort("COM12", "Prolific PL2303GR USB Serial COM Port (COM12)",
+                       "USB VID:PID=067B:23A3", 0x067B, 0x23A3),
+            ListedPort("COM7", "USB Serial Port (COM7)", "USB VID:PID=0403:6001", 0x0403, 0x6001),
         ]
-        if serial_port_candidates("", listed) != ["COM7", "COM10", "COM1"]:
-            raise AssertionError("serial port search order check failed")
-        if serial_port_candidates("COM10", listed) != ["COM10", "COM7", "COM1"]:
+        if serial_port_candidates("", listed) != ["COM4", "COM12"]:
+            raise AssertionError("only the WP810 adapter's ports may be searched")
+        if serial_port_candidates("COM12", listed) != ["COM12", "COM4"]:
             raise AssertionError("last-port-first search order check failed")
 
         class ProbeMaster:
