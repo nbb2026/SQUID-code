@@ -30,7 +30,8 @@ The WP810 tab's Serial Port list starts at **Auto**, the default. It finds the
 WP810 on whatever COM number Windows gave the adapter, using a read-only
 Modbus request. If the WP810 stops answering, it searches every 5 s and carries
 on where it answers again. Choosing a fixed port, such as COM4, keeps the old
-behaviour. See `WP810/README.md`.
+behaviour. See `WP810/README.md`. `test_wp810_auto_port.py` checks it
+with simulated ports, without a window or a serial port.
 
 ## ServerChan notifications
 
