@@ -24,6 +24,14 @@ py -3.13 SQUID_all_NH_dev.py --image frame.png --overlay check.png
 py -3.13 SQUID_all_NH_dev.py evercool inspect        # EverCool command line (inspect|monitor|scheduled)
 ```
 
+## WP810 serial port
+
+The WP810 tab's Serial Port list starts at **Auto**, the default. It finds the
+WP810 on whatever COM number Windows gave the adapter, using a read-only
+Modbus request. If the WP810 stops answering, it searches every 5 s and carries
+on where it answers again. Choosing a fixed port, such as COM4, keeps the old
+behaviour. See `WP810/README.md`.
+
 ## ServerChan notifications
 
 The WP810 page can push alerts through ServerChan. A SendKey is a secret:

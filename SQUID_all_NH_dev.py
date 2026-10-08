@@ -185,6 +185,118 @@ class RTUMaster:
         return list(struct.unpack(">" + "H" * count, payload))
 
 
+# Serial port detection.  "Auto" searches every serial port for the WP810 with
+# the same read-only request the monitor sends (FC03, flow and temperature),
+# so the monitor keeps working when Windows gives the USB adapter another COM
+# number, and finds it again if it stops answering.
+AUTO_PORT = "Auto"
+AUTO_SEARCH_RETRY_SECONDS = 5.0
+PROBE_TIMEOUT_SECONDS = 0.3
+PROBE_ATTEMPTS = 2
+# Another Modbus device answering at the same address is not taken for the
+# WP810 unless its "temperature" is one cooling water can have.
+PROBE_TEMPERATURE_RANGE_C = (-10.0, 150.0)
+
+
+def read_flow_temperature(master: "RTUMaster", config: dict[str, object]) -> tuple[int, int]:
+    """Raw flow and temperature registers (FC03); one request when adjacent."""
+    slave = int(config["slave"])
+    flow_register = int(config["register"])
+    temperature_register = int(config["temperature_register"])
+    if temperature_register == flow_register + 1:
+        raw_flow, raw_temperature = master.read_registers(slave, 3, flow_register, 2)
+    else:
+        raw_flow = master.read_registers(slave, 3, flow_register, 1)[0]
+        raw_temperature = master.read_registers(slave, 3, temperature_register, 1)[0]
+    return raw_flow, raw_temperature
+
+
+def _port_number(name: str) -> tuple[int, str]:
+    digits = re.sub(r"\D", "", name)
+    return (int(digits) if digits else 1_000_000, name)
+
+
+def serial_port_candidates(preferred: str = "", ports: list[object] | None = None) -> list[str]:
+    """Serial ports to search, in order: ``preferred`` (where the WP810 last
+    answered), USB serial adapters, then the rest, each by COM number.
+    Bluetooth links are skipped: the WP810 is wired, and opening one can hang
+    or send the request to a paired device.  ``ports``: list_ports.comports()
+    entries, read afresh when None."""
+    if ports is None:
+        from serial.tools import list_ports  # type: ignore
+
+        ports = list(list_ports.comports())
+    usb: list[str] = []
+    other: list[str] = []
+    for item in ports:
+        device = str(getattr(item, "device", "") or "")
+        text = f"{getattr(item, 'description', '')} {getattr(item, 'hwid', '')}".lower()
+        if not device or "bluetooth" in text or "bthenum" in text:
+            continue
+        (usb if getattr(item, "vid", None) is not None else other).append(device)
+    ordered = sorted(usb, key=_port_number) + sorted(other, key=_port_number)
+    if preferred in ordered:
+        ordered.remove(preferred)
+        ordered.insert(0, preferred)
+    return ordered
+
+
+def probe_wp810(port: str, config: dict[str, object], master_factory=None) -> tuple[int, int] | None:
+    """The raw flow and temperature if a WP810 answers on ``port``, else None
+    (no answer, a busy or missing port, or an implausible temperature)."""
+    if master_factory is None:
+        def master_factory(name: str) -> RTUMaster:
+            return RTUMaster(name, int(config["baud"]), timeout=PROBE_TIMEOUT_SECONDS)
+    try:
+        with master_factory(port) as master:
+            for _attempt in range(PROBE_ATTEMPTS):
+                try:
+                    raw_flow, raw_temperature = read_flow_temperature(master, config)
+                except ModbusError:
+                    continue
+                temperature = raw_temperature * float(config["temperature_scale"])
+                low, high = PROBE_TEMPERATURE_RANGE_C
+                return (raw_flow, raw_temperature) if low <= temperature <= high else None
+    except (OSError, ValueError, ModbusError):  # SerialException is an OSError
+        return None
+    return None
+
+
+def find_wp810_port(
+    config: dict[str, object], ports: list[str], master_factory=None, stopped=lambda: False
+) -> tuple[str, tuple[int, int]] | None:
+    """The first port in ``ports`` where a WP810 answers, with its raw values."""
+    for port in ports:
+        if stopped():
+            return None
+        values = probe_wp810(port, config, master_factory)
+        if values is not None:
+            return port, values
+    return None
+
+
+def search_for_wp810(
+    config: dict[str, object],
+    preferred: str,
+    stop_event: threading.Event,
+    report,
+    candidates=None,
+    finder=None,
+) -> str | None:
+    """Search all serial ports until a WP810 answers; its port, or None once
+    ``stop_event`` is set.  ``report(ports)`` is called before each pass."""
+    candidates = candidates or serial_port_candidates
+    finder = finder or find_wp810_port
+    while not stop_event.is_set():
+        ports = candidates(preferred)
+        report(ports)
+        found = finder(config, ports, stopped=stop_event.is_set)
+        if found is not None:
+            return found[0]
+        stop_event.wait(AUTO_SEARCH_RETRY_SECONDS)
+    return None
+
+
 # ServerChan SendKeys for the MPMS 3 lab notifications (two recipients).
 # A SendKey lets whoever holds it push messages to that recipient, so it is a
 # secret and is kept out of the source.  Keys are taken from the
@@ -753,7 +865,7 @@ class FlowGUI:
         self.last_alarm_notice = 0.0
         self.csv_warning_text = ""
 
-        self.port_var = tk.StringVar(value="COM4")
+        self.port_var = tk.StringVar(value=AUTO_PORT)
         self.baud_var = tk.StringVar(value="9600")
         self.slave_var = tk.StringVar(value="1")
         self.register_var = tk.StringVar(value="0")
@@ -1396,11 +1508,10 @@ class FlowGUI:
         except Exception as exc:  # display driver/import failures in the UI
             messagebox.showerror("Serial Port Error", str(exc))
             return
-        self.port_combo["values"] = ports
-        if "COM4" in ports:
-            self.port_var.set("COM4")
-        elif ports and self.port_var.get() not in ports:
-            self.port_var.set(ports[0])
+        # Auto first: it finds the WP810 whatever COM number Windows gave it.
+        self.port_combo["values"] = [AUTO_PORT, *ports]
+        if self.port_var.get().strip() not in (AUTO_PORT, *ports):
+            self.port_var.set(AUTO_PORT)
 
     def choose_csv(self) -> None:
         filename = filedialog.asksaveasfilename(
@@ -1723,7 +1834,8 @@ class FlowGUI:
                 "csv_path": self.csv_path_var.get().strip(),
             }
             if not config["port"]:
-                raise ValueError("Select a serial port")
+                raise ValueError("Select a serial port, or Auto")
+            config["auto"] = str(config["port"]).casefold() == AUTO_PORT.casefold()
             if not 1 <= config["slave"] <= 247:
                 raise ValueError("Device ID must be between 1 and 247")
             if not 0 <= config["register"] <= 65535:
@@ -1774,7 +1886,11 @@ class FlowGUI:
         self.set_controls_enabled(False)
         self.connect_button.configure(text="Disconnect")
         self.set_status("Connecting", WARNING)
-        self.detail_var.set(f"Opening {config['port']}...")
+        self.detail_var.set(
+            "Searching the serial ports for the WP810..."
+            if config["auto"] else f"Opening {config['port']}..."
+        )
+        self.lost_port = ""
         self.connected = True
         self.worker = threading.Thread(
             target=self.read_worker, args=(config,), daemon=True
@@ -1842,119 +1958,127 @@ class FlowGUI:
                     close_csv()
                     self.events.put(("csv_warning", f"CSV is temporarily unavailable: {exc}"))
 
-            with RTUMaster(str(config["port"]), int(config["baud"])) as master:
-                self.events.put(("connected", config.copy()))
-                failures = 0
-                while not self.stop_event.is_set():
-                    timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
-                    try:
-                        flow_register = int(config["register"])
-                        temperature_register = int(config["temperature_register"])
-                        if temperature_register == flow_register + 1:
-                            registers = master.read_registers(
-                                int(config["slave"]), 3, flow_register, 2
-                            )
-                            raw_flow, raw_temperature = registers
-                        else:
-                            raw_flow = master.read_registers(
-                                int(config["slave"]), 3, flow_register, 1
-                            )[0]
-                            raw_temperature = master.read_registers(
-                                int(config["slave"]), 3, temperature_register, 1
-                            )[0]
-                        flow = float(raw_flow) * float(config["scale"])
-                        temperature = float(raw_temperature) * float(
-                            config["temperature_scale"]
-                        )
-                        sample_time = time.monotonic()
-
-                        if (
-                            csv_output is not None
-                            and sample_time - last_csv_prune
-                            >= CSV_PRUNE_INTERVAL_SECONDS
-                        ):
-                            close_csv()
-                            try:
-                                removed = prune_csv_history(csv_output)
-                                open_csv_append()
-                                if removed:
-                                    self.events.put(
-                                        (
-                                            "csv_info",
-                                            f"Removed {removed} CSV rows older than 30 days",
-                                        )
-                                    )
-                            except (OSError, csv.Error) as exc:
-                                close_csv()
-                                self.events.put(
-                                    ("csv_warning", f"CSV rolling cleanup failed temporarily: {exc}")
-                                )
-                            last_csv_prune = sample_time
-                            last_csv_retry = sample_time
-
-                        if (
-                            csv_output is not None
-                            and writer is None
-                            and sample_time - last_csv_retry
-                            >= CSV_WRITE_INTERVAL_SECONDS
-                        ):
-                            try:
-                                open_csv_append()
-                            except (OSError, csv.Error) as exc:
-                                close_csv()
-                                self.events.put(
-                                    ("csv_warning", f"CSV is still unavailable: {exc}")
-                                )
-                            last_csv_retry = sample_time
-
-                        csv_write_due = (
-                            last_csv_write is None
-                            or sample_time - last_csv_write
-                            >= CSV_WRITE_INTERVAL_SECONDS
-                        )
-                        if writer is not None and csv_write_due:
-                            try:
-                                writer.writerow(
-                                    [
-                                        timestamp,
-                                        f"{flow:.9g}",
-                                        f"{temperature:.9g}",
-                                        f"0x{raw_flow:04X}",
-                                        f"0x{raw_temperature:04X}",
-                                    ]
-                                )
-                                assert csv_handle is not None
-                                csv_handle.flush()
-                                last_csv_write = sample_time
-                                self.events.put(("csv_ok", None))
-                            except (OSError, csv.Error) as exc:
-                                close_csv()
-                                last_csv_retry = sample_time
-                                self.events.put(
-                                    ("csv_warning", f"CSV write failed; automatic retry scheduled: {exc}")
-                                )
-                        self.events.put(
-                            (
-                                "reading",
-                                (
-                                    sample_time,
-                                    timestamp,
-                                    flow,
-                                    temperature,
-                                    raw_flow,
-                                    raw_temperature,
-                                ),
-                            )
-                        )
+            auto = bool(config.get("auto"))
+            port = str(config["port"])
+            while not self.stop_event.is_set():
+                if auto:
+                    found_port = search_for_wp810(
+                        config,
+                        "" if port == AUTO_PORT else port,
+                        self.stop_event,
+                        lambda ports: self.events.put(("searching", ports)),
+                    )
+                    if found_port is None:
+                        break  # Disconnected while searching.
+                    port = found_port
+                try:
+                    with RTUMaster(port, int(config["baud"])) as master:
+                        self.events.put(("connected", dict(config, port=port)))
                         failures = 0
-                    except ModbusError as exc:
-                        failures += 1
-                        self.events.put(("read_error", (failures, str(exc))))
-                        if failures >= 5:
-                            raise ModbusError(
-                                "Five consecutive reads failed; connection stopped"
-                            ) from exc
-                    self.stop_event.wait(float(config["interval"]))
+                        while not self.stop_event.is_set():
+                            timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+                            try:
+                                raw_flow, raw_temperature = read_flow_temperature(master, config)
+                                flow = float(raw_flow) * float(config["scale"])
+                                temperature = float(raw_temperature) * float(
+                                    config["temperature_scale"]
+                                )
+                                sample_time = time.monotonic()
+
+                                if (
+                                    csv_output is not None
+                                    and sample_time - last_csv_prune
+                                    >= CSV_PRUNE_INTERVAL_SECONDS
+                                ):
+                                    close_csv()
+                                    try:
+                                        removed = prune_csv_history(csv_output)
+                                        open_csv_append()
+                                        if removed:
+                                            self.events.put(
+                                                (
+                                                    "csv_info",
+                                                    f"Removed {removed} CSV rows older than 30 days",
+                                                )
+                                            )
+                                    except (OSError, csv.Error) as exc:
+                                        close_csv()
+                                        self.events.put(
+                                            ("csv_warning", f"CSV rolling cleanup failed temporarily: {exc}")
+                                        )
+                                    last_csv_prune = sample_time
+                                    last_csv_retry = sample_time
+
+                                if (
+                                    csv_output is not None
+                                    and writer is None
+                                    and sample_time - last_csv_retry
+                                    >= CSV_WRITE_INTERVAL_SECONDS
+                                ):
+                                    try:
+                                        open_csv_append()
+                                    except (OSError, csv.Error) as exc:
+                                        close_csv()
+                                        self.events.put(
+                                            ("csv_warning", f"CSV is still unavailable: {exc}")
+                                        )
+                                    last_csv_retry = sample_time
+
+                                csv_write_due = (
+                                    last_csv_write is None
+                                    or sample_time - last_csv_write
+                                    >= CSV_WRITE_INTERVAL_SECONDS
+                                )
+                                if writer is not None and csv_write_due:
+                                    try:
+                                        writer.writerow(
+                                            [
+                                                timestamp,
+                                                f"{flow:.9g}",
+                                                f"{temperature:.9g}",
+                                                f"0x{raw_flow:04X}",
+                                                f"0x{raw_temperature:04X}",
+                                            ]
+                                        )
+                                        assert csv_handle is not None
+                                        csv_handle.flush()
+                                        last_csv_write = sample_time
+                                        self.events.put(("csv_ok", None))
+                                    except (OSError, csv.Error) as exc:
+                                        close_csv()
+                                        last_csv_retry = sample_time
+                                        self.events.put(
+                                            ("csv_warning", f"CSV write failed; automatic retry scheduled: {exc}")
+                                        )
+                                self.events.put(
+                                    (
+                                        "reading",
+                                        (
+                                            sample_time,
+                                            timestamp,
+                                            flow,
+                                            temperature,
+                                            raw_flow,
+                                            raw_temperature,
+                                        ),
+                                    )
+                                )
+                                failures = 0
+                            except ModbusError as exc:
+                                failures += 1
+                                self.events.put(("read_error", (failures, str(exc))))
+                                if failures >= 5:
+                                    raise ModbusError(
+                                        "Five consecutive reads failed; connection stopped"
+                                    ) from exc
+                            self.stop_event.wait(float(config["interval"]))
+                except (ModbusError, OSError) as exc:
+                    # An unplugged or renumbered adapter raises SerialException
+                    # (an OSError).  A fixed port stops as before; Auto searches
+                    # every serial port again and carries on where it answers.
+                    if not auto or self.stop_event.is_set():
+                        raise
+                    self.events.put(("lost", (port, str(exc))))
         except Exception as exc:
             if not self.stop_event.is_set():
                 self.events.put(("fatal", str(exc)))
@@ -1969,9 +2093,35 @@ class FlowGUI:
                 if event == "connected":
                     config = payload  # type: ignore[assignment]
                     self.set_status("Connected", ACCENT)
+                    found = " (found automatically)" if config.get("auto") else ""
+                    again = (
+                        f" · reconnected; was {self.lost_port}"
+                        if self.__dict__.get("lost_port") else ""
+                    )
+                    self.lost_port = ""
                     self.detail_var.set(
-                        f"{config['port']} · {config['baud']} 8N1 · "
-                        f"ID {config['slave']} · FC03 · Flow register {config['register']}"
+                        f"{config['port']}{found} · {config['baud']} 8N1 · "
+                        f"ID {config['slave']} · FC03 · Flow register {config['register']}{again}"
+                    )
+                elif event == "searching":
+                    ports = ", ".join(payload) or "no serial ports found"  # type: ignore[arg-type]
+                    if self.__dict__.get("lost_port"):
+                        self.set_status("Communication Error", ERROR)
+                        self.detail_var.set(
+                            f"WP810 lost on {self.lost_port} at {self.lost_at}; "
+                            f"searching {ports} (every {AUTO_SEARCH_RETRY_SECONDS:g} s)..."
+                        )
+                    else:
+                        self.set_status("Searching", WARNING)
+                        self.detail_var.set(f"Searching for the WP810 on {ports}...")
+                elif event == "lost":
+                    port, error_text = payload  # type: ignore[misc]
+                    self.lost_port = str(port)
+                    self.lost_at = datetime.now().strftime("%H:%M:%S")
+                    self.flow_label.configure(fg=ERROR)
+                    self.set_status("Communication Error", ERROR)
+                    self.detail_var.set(
+                        f"WP810 stopped answering on {port} ({error_text}); searching all serial ports..."
                     )
                 elif event == "reading":
                     (
@@ -2380,6 +2530,51 @@ def wp810_run_self_test(log_path: Path | None = None) -> int:
             serverchan_url(sendkey)
         lines.append(f"Default SendKeys: {len(DEFAULT_SERVERCHAN_SENDKEYS)} valid (not printed)")
         lines.append("ServerChan URL check (no network request): PASS")
+
+        class ListedPort:
+            def __init__(self, device: str, description: str, hwid: str, vid: int | None) -> None:
+                self.device, self.description, self.hwid, self.vid = device, description, hwid, vid
+
+        listed = [
+            ListedPort("COM3", "Standard Serial over Bluetooth link (COM3)", "BTHENUM\\{0}", None),
+            ListedPort("COM1", "Communications Port (COM1)", "ACPI\\PNP0501\\0", None),
+            ListedPort("COM10", "USB Serial Port (COM10)", "USB VID:PID=0403:6001", 0x0403),
+            ListedPort("COM7", "USB-SERIAL CH340 (COM7)", "USB VID:PID=1A86:7523", 0x1A86),
+        ]
+        if serial_port_candidates("", listed) != ["COM7", "COM10", "COM1"]:
+            raise AssertionError("serial port search order check failed")
+        if serial_port_candidates("COM10", listed) != ["COM10", "COM7", "COM1"]:
+            raise AssertionError("last-port-first search order check failed")
+
+        class ProbeMaster:
+            def __init__(self, reply: object) -> None:
+                self.reply = reply
+
+            def __enter__(self) -> "ProbeMaster":
+                if self.reply == "busy":
+                    raise OSError("could not open port (in use)")
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                pass
+
+            def read_registers(self, slave: int, function: int, address: int, count: int) -> list[int]:
+                if self.reply is None:
+                    raise ModbusError("Timeout: the device did not respond")
+                return list(self.reply)[address : address + count]  # type: ignore[arg-type]
+
+        # No answer, busy, an answer with an impossible 250.0 degrees C, the WP810.
+        replies = {"COM7": None, "COM10": "busy", "COM1": (186, 2500), "COM12": (186, 163)}
+        probe_config = {
+            "baud": 9600, "slave": 1, "register": 0,
+            "temperature_register": 1, "temperature_scale": 0.1,
+        }
+        found = find_wp810_port(
+            probe_config, list(replies), lambda port: ProbeMaster(replies[port])
+        )
+        if found != ("COM12", (186, 163)):
+            raise AssertionError(f"serial port auto-detect check failed: {found}")
+        lines.append("Serial port auto-detect check: PASS")
         lines.append("RESULT: PASS")
         success = True
     except Exception as exc:
